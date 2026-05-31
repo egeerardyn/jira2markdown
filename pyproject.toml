@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=69", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "jira2markdown"
+version = "0.1.0"
+description = "Export Jira Cloud project data to markdown artifacts"
+requires-python = ">=3.10"
+dependencies = [
+  "requests>=2.32.0",
+  "PyYAML>=6.0.1",
+  "python-dotenv>=1.0.1",
+]
+
+[project.scripts]
+jira2markdown = "jira2markdown.main:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
