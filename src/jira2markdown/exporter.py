@@ -64,6 +64,10 @@ def run_export(config: AppConfig) -> int:
 
         workflow_edges: set[tuple[str, str]] = set()
         workflow_categories: dict[str, str] = {}
+        raw_dir = output_dir / "raw"
+        history_dir = output_dir / "history"
+        raw_dir.mkdir(parents=True, exist_ok=True)
+        history_dir.mkdir(parents=True, exist_ok=True)
 
         for issue_key in issue_keys:
             try:
@@ -81,7 +85,7 @@ def run_export(config: AppConfig) -> int:
                     continue
 
                 issue_artifact_name = sanitize_filename(issue.get("key", issue_key))
-                write_json(output_dir / f"{issue_artifact_name}.json", issue)
+                write_json(raw_dir / f"{issue_artifact_name}.json", issue)
 
                 markdown, issue_links, render_warnings = build_issue_markdown(issue)
                 if render_warnings:
@@ -94,7 +98,7 @@ def run_export(config: AppConfig) -> int:
                     encoding="utf-8",
                 )
 
-                write_history_csv(output_dir / f"{issue_artifact_name}-history.csv", issue)
+                write_history_csv(history_dir / f"{issue_artifact_name}.csv", issue)
                 skipped_count = write_attachment_zip(
                     client,
                     issue,
@@ -304,7 +308,7 @@ def build_frontmatter(
     used_keys = set(frontmatter.keys())
 
     for field_key, field_value in fields.items():
-        if field_key in {"comment", "summary", "issue_key", "issue_id", "priority", "status", "statusCategory", "created", "updated", "assignee", "reporter", "creator", "project", "issuetype", "parent", "votes", "watches", "worklog", "aggregateprogress", "progress", "workratio", "customfield_10014"}:
+        if field_key in {"comment", "description", "attachment", "summary", "issue_key", "issue_id", "priority", "status", "statusCategory", "created", "updated", "assignee", "reporter", "creator", "project", "issuetype", "parent", "votes", "watches", "worklog", "aggregateprogress", "progress", "workratio", "customfield_10014"}:
             continue
 
         output_key = field_key

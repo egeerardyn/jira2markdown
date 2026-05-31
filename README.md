@@ -8,8 +8,8 @@ Export a Jira Cloud project into markdown, json, csv, and mermaid artifacts.
 - Optional max issue limit for fast test runs.
 - Per-issue artifacts:
   - `ISSUEKEY.md` with YAML frontmatter and markdown sections
-  - `ISSUEKEY.json` raw issue payload
-  - `ISSUEKEY-history.csv` changelog item history
+  - `raw/ISSUEKEY.json` raw issue payload
+  - `history/ISSUEKEY.csv` changelog item history
   - `attachments/ISSUEKEY.zip` downloaded attachments
 - Project artifacts:
   - `workflow.mermaid` transition graph
