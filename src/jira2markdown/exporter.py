@@ -8,6 +8,7 @@ import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from .adf import adf_to_markdown
 from .client import JiraClient, JiraClientError
@@ -16,6 +17,7 @@ from .utils import format_jira_timestamp, sanitize_filename, write_json, yaml_fr
 
 
 LOGGER = logging.getLogger(__name__)
+MAX_SUMMARY_FILENAME_LENGTH = 80
 
 
 @dataclass
@@ -69,9 +71,17 @@ def run_export(config: AppConfig) -> int:
         raw_dir.mkdir(parents=True, exist_ok=True)
         history_dir.mkdir(parents=True, exist_ok=True)
 
+        issue_records: list[dict[str, Any]] = []
+        issue_filename_map: dict[str, str] = {}
+
         for issue_key in issue_keys:
+            issue = client.get_issue(issue_key)
+            issue_records.append(issue)
+            issue_filename_map[issue.get("key", issue_key)] = issue_markdown_stem(issue)
+
+        for issue in issue_records:
             try:
-                issue = client.get_issue(issue_key)
+                issue_key = issue.get("key") or "UNKNOWN"
                 changelog = issue.get("changelog", {})
                 histories = changelog.get("histories", [])
                 if changelog.get("total", len(histories)) > len(histories):
@@ -84,10 +94,12 @@ def run_export(config: AppConfig) -> int:
                     LOGGER.warning(msg)
                     continue
 
-                issue_artifact_name = sanitize_filename(issue.get("key", issue_key))
-                write_json(raw_dir / f"{issue_artifact_name}.json", issue)
+                issue_key = issue.get("key", issue_key)
+                issue_key_stem = sanitize_filename(issue_key)
+                issue_artifact_name = issue_markdown_stem(issue)
+                write_json(raw_dir / f"{issue_key_stem}.json", issue)
 
-                markdown, issue_links, render_warnings = build_issue_markdown(issue)
+                markdown, issue_links, render_warnings = build_issue_markdown(issue, issue_filename_map)
                 if render_warnings:
                     for warning in render_warnings:
                         summary.warnings.append(f"{issue_key}: {warning}")
@@ -98,11 +110,11 @@ def run_export(config: AppConfig) -> int:
                     encoding="utf-8",
                 )
 
-                write_history_csv(history_dir / f"{issue_artifact_name}.csv", issue)
+                write_history_csv(history_dir / f"{issue_key_stem}.csv", issue)
                 skipped_count = write_attachment_zip(
                     client,
                     issue,
-                    attachments_root / f"{issue_artifact_name}.zip",
+                    attachments_root / f"{issue_key_stem}.zip",
                 )
                 summary.skipped_attachments += skipped_count
 
@@ -146,13 +158,16 @@ def prepare_output_dir(path: Path, overwrite: bool, merge: bool) -> None:
     path.mkdir(parents=True, exist_ok=True)
 
 
-def build_issue_markdown(issue: dict[str, Any]) -> tuple[str, list[str], list[str]]:
+def build_issue_markdown(
+    issue: dict[str, Any],
+    filename_map: dict[str, str],
+) -> tuple[str, list[str], list[str]]:
     fields = issue.get("fields", {})
 
     description_doc = fields.get("description")
     description_render = adf_to_markdown(description_doc)
 
-    connected_ticket_lines = render_connected_tickets(issue)
+    connected_ticket_lines = render_connected_tickets(issue, filename_map)
     attachment_lines, attachment_links = render_attachments(issue)
     comments_text, comment_links, warnings = render_comments(fields)
 
@@ -182,27 +197,55 @@ def build_issue_markdown(issue: dict[str, Any]) -> tuple[str, list[str], list[st
     return "\n".join(sections), all_external_links, all_warnings
 
 
-def render_connected_tickets(issue: dict[str, Any]) -> list[str]:
+def render_connected_tickets(issue: dict[str, Any], filename_map: dict[str, str]) -> list[str]:
     fields = issue.get("fields", {})
     lines: list[str] = []
 
     parent = fields.get("parent")
     if parent and parent.get("key"):
-        lines.append(format_ticket_link("parent", parent.get("key")))
+        lines.append(
+            format_ticket_link(
+                "parent",
+                parent.get("key"),
+                (parent.get("fields") or {}).get("summary"),
+                filename_map,
+            )
+        )
 
     for subtask in fields.get("subtasks", []):
         key = subtask.get("key")
         if key:
-            lines.append(format_ticket_link("subtask", key))
+            lines.append(
+                format_ticket_link(
+                    "subtask",
+                    key,
+                    (subtask.get("fields") or {}).get("summary"),
+                    filename_map,
+                )
+            )
 
     for link in fields.get("issuelinks", []):
         link_type = (link.get("type") or {}).get("name", "related")
         inward = link.get("inwardIssue")
         outward = link.get("outwardIssue")
         if inward and inward.get("key"):
-            lines.append(format_ticket_link(f"{link_type} (inward)", inward.get("key")))
+            lines.append(
+                format_ticket_link(
+                    f"{link_type} (inward)",
+                    inward.get("key"),
+                    (inward.get("fields") or {}).get("summary"),
+                    filename_map,
+                )
+            )
         if outward and outward.get("key"):
-            lines.append(format_ticket_link(f"{link_type} (outward)", outward.get("key")))
+            lines.append(
+                format_ticket_link(
+                    f"{link_type} (outward)",
+                    outward.get("key"),
+                    (outward.get("fields") or {}).get("summary"),
+                    filename_map,
+                )
+            )
 
     return lines
 
@@ -226,11 +269,17 @@ def render_attachments(issue: dict[str, Any]) -> tuple[list[str], list[str]]:
     return lines, links
 
 
-def format_ticket_link(label: str, key: str | None) -> str:
+def format_ticket_link(
+    label: str,
+    key: str | None,
+    summary: str | None,
+    filename_map: dict[str, str],
+) -> str:
     if key:
-        return f"- {label}: [{key}]({sanitize_filename(key)}.md)"
-    if key:
-        return f"- {label}: {key}"
+        target = filename_map.get(key, sanitize_filename(key))
+        display_text = key if not summary else f"{key} {summary}"
+        encoded_target = quote(f"{target}.md", safe="/")
+        return f"- {label}: [{display_text}]({encoded_target})"
     return f"- {label}: unknown"
 
 
@@ -406,6 +455,27 @@ def normalize_frontmatter_key(raw_key: str) -> str:
     key = re.sub(r"[^a-z0-9]+", "_", key)
     key = key.strip("_")
     return key or "custom_field"
+
+
+def issue_markdown_stem(issue: dict[str, Any]) -> str:
+    issue_key = issue.get("key") or "UNKNOWN"
+    summary = ((issue.get("fields") or {}).get("summary") or "").strip()
+    if not summary:
+        return sanitize_filename(issue_key)
+
+    summary_part = sanitize_summary_for_filename(summary, MAX_SUMMARY_FILENAME_LENGTH)
+    if summary_part:
+        return f"{sanitize_filename(issue_key)} {summary_part}"
+    return sanitize_filename(issue_key)
+
+
+def sanitize_summary_for_filename(summary: str, max_length: int) -> str:
+    normalized = re.sub(r"\s+", " ", summary).strip()
+    normalized = re.sub(r"[^A-Za-z0-9 .,_()\-]", "", normalized)
+    normalized = normalized.strip(" .")
+    if len(normalized) > max_length:
+        normalized = normalized[:max_length].rstrip(" .")
+    return normalized
 
 
 def dedupe_key(base_key: str, existing_keys: set[str]) -> str:
