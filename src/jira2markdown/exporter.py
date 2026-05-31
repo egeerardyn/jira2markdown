@@ -272,7 +272,18 @@ def render_connected_tickets(
                 )
             )
 
+    lines = remove_duplicates_preserve_order(lines)
+
     return lines
+
+def remove_duplicates_preserve_order(lines) -> list[str]:
+    seen = set()
+    result = []
+    for line in lines:
+        if line not in seen:
+            seen.add(line)
+            result.append(line)
+    return result
 
 
 def register_parent_child_links(issue: dict[str, Any], child_issue_map: dict[str, list[dict[str, Any]]]) -> None:
@@ -396,7 +407,6 @@ def build_frontmatter(
             ("aggregateprogress", format_progress(fields.get("aggregateprogress"))),
             ("progress", format_progress(fields.get("progress"))),
             ("workratio", format_workratio(fields.get("workratio"))),
-            ("external_links", external_links),
         ]
     )
 
@@ -409,7 +419,7 @@ def build_frontmatter(
     used_keys = set(frontmatter.keys())
 
     for field_key, field_value in fields.items():
-        if field_key in {"comment", "description", "attachment", "summary", "issue_key", "issue_id", "priority", "status", "statusCategory", "created", "updated", "assignee", "reporter", "creator", "project", "issuetype", "parent", "resolution", "votes", "watches", "worklog", "aggregateprogress", "progress", "workratio", "customfield_10014"}:
+        if field_key in {"comment", "description", "attachment", "summary", "issue_key", "issue_id", "priority", "status", "statusCategory", "created", "updated", "assignee", "reporter", "creator", "project", "issuetype", "parent", "resolution", "votes", "watches", "worklog", "aggregateprogress", "progress", "workratio", "customfield_10014","external_links"}:
             continue
 
         output_key = field_key
