@@ -73,11 +73,13 @@ def run_export(config: AppConfig) -> int:
 
         issue_records: list[dict[str, Any]] = []
         issue_filename_map: dict[str, str] = {}
+        child_issue_map: dict[str, list[dict[str, Any]]] = {}
 
         for issue_key in issue_keys:
             issue = client.get_issue(issue_key)
             issue_records.append(issue)
             issue_filename_map[issue.get("key", issue_key)] = issue_markdown_stem(issue)
+            register_parent_child_links(issue, child_issue_map)
 
         for issue in issue_records:
             try:
@@ -99,7 +101,11 @@ def run_export(config: AppConfig) -> int:
                 issue_artifact_name = issue_markdown_stem(issue)
                 write_json(raw_dir / f"{issue_key_stem}.json", issue)
 
-                markdown, issue_links, render_warnings = build_issue_markdown(issue, issue_filename_map)
+                markdown, issue_links, render_warnings = build_issue_markdown(
+                    issue,
+                    issue_filename_map,
+                    child_issue_map,
+                )
                 if render_warnings:
                     for warning in render_warnings:
                         summary.warnings.append(f"{issue_key}: {warning}")
@@ -161,45 +167,51 @@ def prepare_output_dir(path: Path, overwrite: bool, merge: bool) -> None:
 def build_issue_markdown(
     issue: dict[str, Any],
     filename_map: dict[str, str],
+    child_issue_map: dict[str, list[dict[str, Any]]],
 ) -> tuple[str, list[str], list[str]]:
     fields = issue.get("fields", {})
 
     description_doc = fields.get("description")
     description_render = adf_to_markdown(description_doc)
 
-    connected_ticket_lines = render_connected_tickets(issue, filename_map)
-    attachment_lines, attachment_links = render_attachments(issue)
+    connected_ticket_lines = render_connected_tickets(issue, filename_map, child_issue_map)
+    attachment_lines = render_attachments(issue)
     comments_text, comment_links, warnings = render_comments(fields)
 
     all_external_links = sorted(
-        set(description_render.links + attachment_links + comment_links)
+        set(description_render.links + comment_links)
     )
     all_warnings = description_render.warnings + warnings
 
     external_link_lines = [f"- external link: {url}" for url in all_external_links]
-    attachment_and_link_lines = attachment_lines + external_link_lines
 
     section_title = frontmatter_title(issue)
 
-    sections = [
-        f"# {section_title}\n\n" + (description_render.markdown.strip() or "_No description_") + "\n",
-        "# Connected Tickets\n\n"
-        + ("\n".join(connected_ticket_lines) if connected_ticket_lines else "_No linked tickets_")
-        + "\n",
-        "# Attachments and Links\n\n" + (
-            "\n".join(attachment_and_link_lines)
-            if attachment_and_link_lines
-            else "_No attachments or links_"
-        )
-        + "\n",
-        "# Comments\n\n" + (comments_text.strip() if comments_text.strip() else "_No comments_") + "\n",
-    ]
+    sections = [f"# {section_title}\n\n" + (description_render.markdown.strip() or "_No description_") + "\n"]
+
+    if connected_ticket_lines:
+        sections.append("# Connected Tickets\n\n" + "\n".join(connected_ticket_lines) + "\n")
+
+    if attachment_lines:
+        sections.append("# Attachments\n\n" + "\n".join(attachment_lines) + "\n")
+
+    if external_link_lines:
+        sections.append("# External Links\n\n" + "\n".join(external_link_lines) + "\n")
+
+    if comments_text.strip():
+        sections.append("# Comments\n\n" + comments_text.strip() + "\n")
+
     return "\n".join(sections), all_external_links, all_warnings
 
 
-def render_connected_tickets(issue: dict[str, Any], filename_map: dict[str, str]) -> list[str]:
+def render_connected_tickets(
+    issue: dict[str, Any],
+    filename_map: dict[str, str],
+    child_issue_map: dict[str, list[dict[str, Any]]],
+) -> list[str]:
     fields = issue.get("fields", {})
     lines: list[str] = []
+    issue_key = issue.get("key")
 
     parent = fields.get("parent")
     if parent and parent.get("key"):
@@ -211,6 +223,19 @@ def render_connected_tickets(issue: dict[str, Any], filename_map: dict[str, str]
                 filename_map,
             )
         )
+
+    if is_epic_issue(fields):
+        for child in sorted(child_issue_map.get(issue_key, []), key=lambda item: item.get("key") or ""):
+            child_key = child.get("key")
+            if child_key:
+                lines.append(
+                    format_ticket_link(
+                        "child",
+                        child_key,
+                        (child.get("fields") or {}).get("summary"),
+                        filename_map,
+                    )
+                )
 
     for subtask in fields.get("subtasks", []):
         key = subtask.get("key")
@@ -250,23 +275,46 @@ def render_connected_tickets(issue: dict[str, Any], filename_map: dict[str, str]
     return lines
 
 
-def render_attachments(issue: dict[str, Any]) -> tuple[list[str], list[str]]:
+def register_parent_child_links(issue: dict[str, Any], child_issue_map: dict[str, list[dict[str, Any]]]) -> None:
+    fields = issue.get("fields", {})
+    issue_key = issue.get("key")
+    if not issue_key:
+        return
+
+    parent = fields.get("parent")
+    parent_key = parent.get("key") if isinstance(parent, dict) else None
+    if parent_key:
+        child_issue_map.setdefault(parent_key, []).append(issue)
+
+    epic_key = fields.get("customfield_10014")
+    if isinstance(epic_key, str) and epic_key.strip():
+        child_issue_map.setdefault(epic_key.strip(), []).append(issue)
+
+
+def is_epic_issue(fields: dict[str, Any]) -> bool:
+    issuetype = fields.get("issuetype") or {}
+    name = issuetype.get("name")
+    return isinstance(name, str) and name.strip().lower() == "epic"
+
+
+def render_attachments(issue: dict[str, Any]) -> list[str]:
     fields = issue.get("fields", {})
     lines: list[str] = []
-    links: list[str] = []
+    attachments = fields.get("attachment", [])
+    if not attachments:
+        return lines
 
-    for attachment in fields.get("attachment", []):
+    issue_key = issue.get("key", "issue")
+    zip_target = quote(f"attachments/{sanitize_filename(issue_key)}.zip", safe="/")
+    lines.append(f"- [Attachments]({zip_target})")
+
+    used_names: set[str] = set()
+    for attachment in attachments:
         name = attachment.get("filename", "unnamed")
-        url = attachment.get("content")
-        size = attachment.get("size")
-        if url:
-            links.append(url)
-            label = f"{name} ({size} bytes)" if size is not None else name
-            lines.append(f"- attachment: [{label}]({url})")
-        else:
-            lines.append(f"- attachment: {name}")
+        entry_name = unique_attachment_name(name, used_names)
+        lines.append(f"  - {entry_name}")
 
-    return lines, links
+    return lines
 
 
 def format_ticket_link(
@@ -303,6 +351,9 @@ def render_comments(fields: dict[str, Any]) -> tuple[str, list[str], list[str]]:
     if (comment_payload.get("total") or len(comments_sorted)) > len(comments_sorted):
         warnings.append("Comment list may be incomplete due to visibility or pagination limits.")
 
+    if not blocks:
+        return "", sorted(set(links)), warnings
+
     return "\n".join(blocks), sorted(set(links)), warnings
 
 
@@ -325,6 +376,7 @@ def build_frontmatter(
         ("priority", (fields.get("priority") or {}).get("name")),
         ("status", (fields.get("status") or {}).get("name")),
         ("status_category", (fields.get("statusCategory") or {}).get("name")),
+        ("resolution", (fields.get("resolution") or {}).get("name")),
     ]
 
     if title != summary:
@@ -357,7 +409,7 @@ def build_frontmatter(
     used_keys = set(frontmatter.keys())
 
     for field_key, field_value in fields.items():
-        if field_key in {"comment", "description", "attachment", "summary", "issue_key", "issue_id", "priority", "status", "statusCategory", "created", "updated", "assignee", "reporter", "creator", "project", "issuetype", "parent", "votes", "watches", "worklog", "aggregateprogress", "progress", "workratio", "customfield_10014"}:
+        if field_key in {"comment", "description", "attachment", "summary", "issue_key", "issue_id", "priority", "status", "statusCategory", "created", "updated", "assignee", "reporter", "creator", "project", "issuetype", "parent", "resolution", "votes", "watches", "worklog", "aggregateprogress", "progress", "workratio", "customfield_10014"}:
             continue
 
         output_key = field_key
